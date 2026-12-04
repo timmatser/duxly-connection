@@ -2,8 +2,11 @@
 
 client_id = "e50fb5e8889f6dd07ceb8f77b9ea55f7"
 name = "Duxly Connection Baskets"
-application_url = "https://d23dbydr2m94fv.cloudfront.net/?client_id=e50fb5e8889f6dd07ceb8f77b9ea55f7"
-embedded = true
+# Not embedded and not on the shared Duxly Connection frontend. This app was created after
+# 1 Dec 2026, so Shopify only accepts expiring offline tokens for it, and the shared callback
+# does not request those yet. The token is fetched by ~/Dev/baskets/scripts/shopify-auth.mjs.
+application_url = "https://baskets.duxly.eu/"
+embedded = false
 handle = "duxly-connection-baskets"
 
 [build]
@@ -29,12 +32,16 @@ api_version = "2026-10"
   uri = "https://lf3gyfp569.execute-api.eu-central-1.amazonaws.com/prod/webhooks"
 
 [access_scopes]
-# Baskèts: read-only. One-time extract for the buying-signal prototype (~/Dev/baskets): catalogue,
-# stock per location, sales through ShopifyQL (read_reports). read_orders is the 60-day cross-check.
-scopes = "read_products,read_inventory,read_locations,read_orders,read_reports"
+# Baskèts: read-only, for the buying-signal prototype (~/Dev/baskets): catalogue, stock per
+# location, and sales and stock history through ShopifyQL (read_reports). No read_orders: the
+# extract reads no individual orders.
+scopes = "read_products,read_inventory,read_locations,read_reports"
 use_legacy_install_flow = false
 
 [auth]
+# Only the local helper. Do NOT add the shared /prod/callback back: a code exchange there retires
+# the refresh token kept in SSM and overwrites access-token with a non-expiring token, which
+# Shopify refuses for this app.
 redirect_urls = [
-  "https://lf3gyfp569.execute-api.eu-central-1.amazonaws.com/prod/callback"
+  "http://localhost:8138/callback"
 ]
