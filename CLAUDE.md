@@ -220,6 +220,7 @@ Each Shopify client gets their own custom distribution app registration. All reg
 | `dancohr` | Dancohr | dancohr | — |
 | `duxly-connection-bedshop` | Bedshop (client transfer store, Lightspeed → Shopify sync; Duxly org 129939554) | bedshop-shop-fg6pb1r9 | `shopify.app.bedshop.toml` |
 | `duxly-connection-hdw` | Handdoekwereld (Bedshop; client transfer store, Lightspeed → Shopify, stock and orders with Retail; app name "Duxly Connection HDW": names are capped at 30 characters) | handdoekwereld-epchjx5q | `shopify.app.hdw.toml` |
+| `duxly-connection-baskets` | Baskèts (read-only: one-time extract for the buying-signal prototype in `~/Dev/baskets`; sales through ShopifyQL, which needs `read_reports` and protected customer data level 2; app id 455928119297) | baskets-production | `shopify.app.baskets.toml` |
 
 ### How It Works
 
