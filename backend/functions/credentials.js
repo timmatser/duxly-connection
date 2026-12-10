@@ -52,64 +52,144 @@ async function getShopAccessToken(appId, shop) {
 }
 
 /**
- * Store shop credentials in Parameter Store
- * @param {string} appId - The app identifier
- * @param {string} shop - The shop domain
- * @param {string} accessToken - The Shopify access token
- * @param {string} scopes - The granted OAuth scopes
+ * Per-shop lock around anything that obtains or replaces a shop's token pair
+ * (code grant, refresh, delete). Shopify retires every other refresh token when
+ * a new one is acquired, so two of these overlapping can leave a retired pair in
+ * SSM. Creating a parameter with Overwrite=false is atomic in SSM; a lock older
+ * than LOCK_STALE_MS belongs to a crashed run and is taken over.
+ *
+ * @param {number} waitMs how long to wait for a held lock; 0 = give up at once
+ * @returns {Promise<{acquired: boolean, result?: any}>} fn's result when acquired
  */
-async function storeShopCredentials(appId, shop, accessToken, scopes) {
-  const basePath = `${PREFIX}/shops/${appId}/${shop}`;
+const LOCK_STALE_MS = 2 * 60 * 1000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  await Promise.all([
-    ssmClient.send(new PutParameterCommand({
-      Name: `${basePath}/access-token`,
-      Value: accessToken,
-      Type: 'SecureString',
-      Description: `Shopify access token for ${shop} (app: ${appId})`,
-      Overwrite: true,
-    })),
-    ssmClient.send(new PutParameterCommand({
-      Name: `${basePath}/scopes`,
-      Value: scopes,
-      Type: 'String',
-      Description: `Shopify scopes for ${shop} (app: ${appId})`,
-      Overwrite: true,
-    })),
-    ssmClient.send(new PutParameterCommand({
-      Name: `${basePath}/installed-at`,
-      Value: new Date().toISOString(),
-      Type: 'String',
-      Description: `Installation timestamp for ${shop} (app: ${appId})`,
-      Overwrite: true,
-    })),
-  ]);
+async function withShopLock(appId, shop, fn, { waitMs = 0, ssm = ssmClient, clock = () => Date.now() } = {}) {
+  const name = `${PREFIX}/shops/${appId}/${shop}/refresh-lock`;
+  const create = () => ssm.send(new PutParameterCommand({ Name: name, Value: String(clock()), Type: 'String', Overwrite: false }));
+  const deadline = clock() + waitMs;
+  let acquired = false;
+  for (;;) {
+    try {
+      await create();
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err.name !== 'ParameterAlreadyExists') throw err;
+    }
+    const held = await ssm.send(new GetParameterCommand({ Name: name })).catch(() => null);
+    if (held && clock() - Number(held.Parameter.Value) >= LOCK_STALE_MS) {
+      await ssm.send(new DeleteParameterCommand({ Name: name })).catch(() => {});
+      continue;
+    }
+    if (clock() >= deadline) break;
+    await sleep(500);
+  }
+  if (!acquired) return { acquired: false };
+  try {
+    return { acquired: true, result: await fn() };
+  } finally {
+    await ssm.send(new DeleteParameterCommand({ Name: name })).catch(() => {});
+  }
 }
 
 /**
- * Delete shop credentials from Parameter Store
- * @param {string} appId - The app identifier
- * @param {string} shop - The shop domain
+ * Store shop credentials in Parameter Store.
+ *
+ * For an expiring token (tokenData.refresh_token present) the refresh token is
+ * written FIRST: if a later write fails, the stored refresh token is still the
+ * newest one Shopify issued, and the refresher can recover from it. The expiry
+ * times go last, so a half-written set looks stale and is refreshed again.
+ *
+ * @param {string} appId
+ * @param {string} shop
+ * @param {{access_token: string, scope?: string, expires_in?: number,
+ *          refresh_token?: string, refresh_token_expires_in?: number}} tokenData
+ * @param {{ssm?: object, now?: number, installed?: boolean}} [opts]
+ *        installed=false for a refresh (keeps installed-at and scopes as they are)
  */
-async function deleteShopCredentials(appId, shop) {
+async function storeShopCredentials(appId, shop, tokenData, { ssm = ssmClient, now = Date.now(), installed = true } = {}) {
   const basePath = `${PREFIX}/shops/${appId}/${shop}`;
+  const put = (name, value, type = 'String') => ssm.send(new PutParameterCommand({
+    Name: `${basePath}/${name}`,
+    Value: value,
+    Type: type,
+    Description: `Shopify ${name} for ${shop} (app: ${appId})`,
+    Overwrite: true,
+  }));
+  const iso = (seconds) => new Date(now + seconds * 1000).toISOString();
 
-  const deletePromises = [
-    'access-token',
-    'scopes',
-    'installed-at',
-  ].map(param =>
-    ssmClient.send(new DeleteParameterCommand({
-      Name: `${basePath}/${param}`,
-    })).catch(err => {
-      // Ignore if parameter doesn't exist
-      if (err.name !== 'ParameterNotFound') {
-        throw err;
-      }
-    })
-  );
+  if (tokenData.refresh_token) {
+    await put('refresh-token', tokenData.refresh_token, 'SecureString');
+    await put('access-token', tokenData.access_token, 'SecureString');
+    await put('access-token-expires-at', iso(tokenData.expires_in));
+    await put('refresh-token-expires-at', iso(tokenData.refresh_token_expires_in));
+  } else {
+    await put('access-token', tokenData.access_token, 'SecureString');
+    // A non-expiring install replaces an earlier expiring one: drop its leftovers
+    // so the refresher stops touching this shop.
+    for (const name of ['refresh-token', 'access-token-expires-at', 'refresh-token-expires-at']) {
+      await ssm.send(new DeleteParameterCommand({ Name: `${basePath}/${name}` })).catch((err) => {
+        if (err.name !== 'ParameterNotFound') throw err;
+      });
+    }
+  }
 
-  await Promise.all(deletePromises);
+  if (installed) {
+    await put('scopes', tokenData.scope || '');
+    await put('installed-at', new Date(now).toISOString());
+    // A fresh authorisation ends any refresh-failure episode.
+    await ssm.send(new DeleteParameterCommand({ Name: `${basePath}/refresh-failed-at` })).catch((err) => {
+      if (err.name !== 'ParameterNotFound') throw err;
+    });
+  }
+}
+
+/**
+ * Delete every parameter under /shops/{appId}/{shop}/ (exact path, one app),
+ * whatever was stored there: token, refresh token, expiry times, scopes.
+ * @returns {Promise<string[]>} the deleted parameter names
+ */
+async function deleteShopCredentials(appId, shop, ssm = ssmClient) {
+  // Under the lock, so a refresh in flight cannot write the pair back afterwards.
+  // Past the wait, delete anyway: an uninstall must not be blocked by a stuck lock.
+  const { acquired, result } = await withShopLock(appId, shop, () => deleteShopParams(appId, shop, ssm), { waitMs: 15000, ssm });
+  return acquired ? result : deleteShopParams(appId, shop, ssm);
+}
+
+async function deleteShopParams(appId, shop, ssm) {
+  const path = `${PREFIX}/shops/${appId}/${shop}`;
+  const names = [];
+  let nextToken;
+  do {
+    const res = await ssm.send(new GetParametersByPathCommand({ Path: path, Recursive: true, NextToken: nextToken }));
+    for (const p of res.Parameters || []) names.push(p.Name);
+    nextToken = res.NextToken;
+  } while (nextToken);
+
+  for (const name of names) {
+    await ssm.send(new DeleteParameterCommand({ Name: name })).catch((err) => {
+      if (err.name !== 'ParameterNotFound') throw err;
+    });
+    console.log(`Deleted parameter: ${name}`);
+  }
+  return names.filter((n) => !n.endsWith('/refresh-lock')); // our own lock is not a credential
+}
+
+/**
+ * Whether this app requests expiring offline tokens at install.
+ * Opt-in per app via {PREFIX}/apps/{appId}/expiring-tokens = "true". Required by
+ * Shopify for every app created on or after 1 Dec 2026; apps created before
+ * keep non-expiring tokens unless switched.
+ */
+async function usesExpiringTokens(appId) {
+  try {
+    const res = await ssmClient.send(new GetParameterCommand({ Name: `${PREFIX}/apps/${appId}/expiring-tokens` }));
+    return (res.Parameter.Value || '').trim().toLowerCase() === 'true';
+  } catch (err) {
+    if (err.name === 'ParameterNotFound') return false;
+    throw err;
+  }
 }
 
 /**
@@ -211,5 +291,7 @@ module.exports = {
   deleteShopCredentials,
   findAppByClientId,
   loadAllAppCredentials,
+  usesExpiringTokens,
+  withShopLock,
   PREFIX,
 };

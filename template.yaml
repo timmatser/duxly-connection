@@ -154,6 +154,7 @@ Resources:
                 - ssm:GetParameter
                 - ssm:GetParameters
                 - ssm:GetParametersByPath
+                - ssm:PutParameter   # per-shop refresh-lock
                 - ssm:DeleteParameter
               Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ParameterStorePrefix}/*'
             - Effect: Allow
@@ -181,6 +182,7 @@ Resources:
                 - ssm:GetParameter
                 - ssm:GetParameters
                 - ssm:GetParametersByPath
+                - ssm:PutParameter   # per-shop refresh-lock
                 - ssm:DeleteParameter
               Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ParameterStorePrefix}/*'
       Events:
@@ -190,6 +192,48 @@ Resources:
             RestApiId: !Ref ShopifyApi
             Path: /webhooks
             Method: POST
+
+  # Lambda Function - Token Refresher
+  # The one writer of expiring Shopify offline tokens (apps with
+  # apps/{appId}/expiring-tokens = "true"). Consumers only read access-token.
+  # Reserved concurrency 1 + a per-shop SSM lock keep refreshes from overlapping.
+  # Cost: ~2,900 short invocations a month, standard SSM params: well under 1 EUR.
+  TokenRefresherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/
+      Handler: tokenRefresher.handler
+      Timeout: 120
+      MemorySize: 256
+      ReservedConcurrentExecutions: 1
+      LoggingConfig:
+        LogGroup: !Ref TokenRefresherLogGroup
+      EventInvokeConfig:
+        MaximumRetryAttempts: 0
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - ssm:GetParameter
+                - ssm:GetParameters
+                - ssm:GetParametersByPath
+                - ssm:PutParameter
+                - ssm:DeleteParameter
+              Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ParameterStorePrefix}/*'
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !ImportValue duxly-support-ErrorsTableArn
+      Events:
+        Every15Minutes:
+          Type: Schedule
+          Properties:
+            Schedule: rate(15 minutes)
+
+  TokenRefresherLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/duxly-connection-token-refresher
+      RetentionInDays: 30
 
   # Lambda Function - GDPR Compliance Webhooks
   GdprFunction:
@@ -326,6 +370,10 @@ Outputs:
   DisconnectFunctionArn:
     Description: Disconnect Lambda Function ARN
     Value: !GetAtt DisconnectFunction.Arn
+
+  TokenRefresherFunctionName:
+    Description: Invoke with {"appId","shop","force":true} to refresh one shop on a 401
+    Value: !Ref TokenRefresherFunction
 
   GdprFunctionArn:
     Description: GDPR Compliance Lambda Function ARN

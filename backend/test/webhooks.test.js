@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const { createHandler, verifyWebhookHmac, deleteShopParams } = require('../functions/webhooks');
+const { createHandler, verifyWebhookHmac } = require('../functions/webhooks');
 
 const APPS = {
   'cid-a': { appId: 'app-a', clientId: 'cid-a', clientSecret: 'secret-a' },
@@ -88,19 +88,38 @@ test('verifyWebhookHmac never throws on odd input', () => {
   assert.equal(verifyWebhookHmac(Buffer.from(BODY), sign(BODY, ''), ''), false);
 });
 
-test('deleteShopParams lists the exact app/shop path and deletes what is there', async () => {
-  const sent = [];
+test('deleteShopCredentials deletes the exact app/shop path only, under the lock', async () => {
+  const { deleteShopCredentials } = require('../functions/credentials');
+  const params = new Set([
+    '/shopify/duxly-connection/shops/app-a/shop1.myshopify.com/access-token',
+    '/shopify/duxly-connection/shops/app-a/shop1.myshopify.com/scopes',
+    '/shopify/duxly-connection/shops/app-b/shop1.myshopify.com/access-token',
+    '/shopify/duxly-connection/shops/app-a/shop10.myshopify.com/access-token',
+  ]);
+  const paths = [];
   const ssm = {
     send: async (cmd) => {
-      sent.push([cmd.constructor.name, cmd.input]);
-      if (cmd.constructor.name === 'GetParametersByPathCommand') {
-        return { Parameters: [{ Name: '/shopify/duxly-connection/shops/app-a/shop1.myshopify.com/access-token' }] };
+      const i = cmd.input;
+      switch (cmd.constructor.name) {
+        case 'GetParametersByPathCommand':
+          paths.push(i.Path);
+          return { Parameters: [...params].filter((n) => n.startsWith(`${i.Path}/`)).map((Name) => ({ Name })) };
+        case 'PutParameterCommand':
+          if (params.has(i.Name) && i.Overwrite === false) throw Object.assign(new Error('x'), { name: 'ParameterAlreadyExists' });
+          params.add(i.Name);
+          return {};
+        case 'DeleteParameterCommand':
+          if (!params.delete(i.Name)) throw Object.assign(new Error('x'), { name: 'ParameterNotFound' });
+          return {};
+        default:
+          throw new Error(cmd.constructor.name);
       }
-      return {};
     },
   };
-  const names = await deleteShopParams('app-a', 'shop1.myshopify.com', ssm);
-  assert.equal(sent[0][1].Path, '/shopify/duxly-connection/shops/app-a/shop1.myshopify.com');
-  assert.deepEqual(names, ['/shopify/duxly-connection/shops/app-a/shop1.myshopify.com/access-token']);
-  assert.deepEqual(sent.slice(1).map(([n, i]) => [n, i.Name]), [['DeleteParameterCommand', names[0]]]);
+  await deleteShopCredentials('app-a', 'shop1.myshopify.com', ssm);
+  assert.deepEqual(paths, ['/shopify/duxly-connection/shops/app-a/shop1.myshopify.com']);
+  assert.deepEqual([...params].sort(), [
+    '/shopify/duxly-connection/shops/app-a/shop10.myshopify.com/access-token',
+    '/shopify/duxly-connection/shops/app-b/shop1.myshopify.com/access-token',
+  ]);
 });

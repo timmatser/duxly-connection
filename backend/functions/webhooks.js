@@ -11,10 +11,7 @@
  */
 
 const crypto = require('crypto');
-const { loadAllAppCredentials, PREFIX } = require('./credentials');
-const { SSMClient, GetParametersByPathCommand, DeleteParameterCommand } = require('@aws-sdk/client-ssm');
-
-const ssmClient = new SSMClient({ region: process.env.AWS_REGION || 'eu-central-1' });
+const { loadAllAppCredentials, deleteShopCredentials } = require('./credentials');
 
 // Shopify sends the permanent myshopify domain. Anything else is refused
 // before it can become part of an SSM path.
@@ -53,30 +50,7 @@ function findSigningApp(body, hmacHeader, apps) {
   return null;
 }
 
-/**
- * Delete every parameter under /shops/{appId}/{shop}/ (exact path, one app).
- * Covers whatever the callback stores there, including refresh tokens.
- */
-async function deleteShopParams(appId, shop, ssm = ssmClient) {
-  const path = `${PREFIX}/shops/${appId}/${shop}`;
-  const names = [];
-  let nextToken;
-  do {
-    const res = await ssm.send(new GetParametersByPathCommand({ Path: path, Recursive: true, NextToken: nextToken }));
-    for (const p of res.Parameters || []) names.push(p.Name);
-    nextToken = res.NextToken;
-  } while (nextToken);
-
-  for (const name of names) {
-    await ssm.send(new DeleteParameterCommand({ Name: name })).catch((err) => {
-      if (err.name !== 'ParameterNotFound') throw err;
-    });
-    console.log(`Deleted parameter: ${name}`);
-  }
-  return names;
-}
-
-function createHandler({ loadApps = loadAllAppCredentials, deleteParams = deleteShopParams } = {}) {
+function createHandler({ loadApps = loadAllAppCredentials, deleteParams = deleteShopCredentials } = {}) {
   return async (event) => {
     try {
       const headers = {};
@@ -124,5 +98,4 @@ exports.handler = createHandler();
 exports.createHandler = createHandler;
 exports.verifyWebhookHmac = verifyWebhookHmac;
 exports.findSigningApp = findSigningApp;
-exports.deleteShopParams = deleteShopParams;
 exports.SHOP_DOMAIN_RE = SHOP_DOMAIN_RE;

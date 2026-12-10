@@ -152,10 +152,29 @@ VITE_APP_ID=duxly-connection
 **Shop credentials** (per app per shop):
 ```
 /shopify/duxly-connection/shops/{appId}/{shop-domain}/
-  ├── access-token (SecureString)
+  ├── access-token (SecureString)          # what every consumer reads
   ├── scopes (String)
-  └── installed-at (String, ISO timestamp)
+  ├── installed-at (String, ISO timestamp)
+  │   only for apps on expiring tokens:
+  ├── refresh-token (SecureString)
+  ├── access-token-expires-at (String, ISO)
+  ├── refresh-token-expires-at (String, ISO)
+  ├── refresh-lock (String, transient)     # held while one process refreshes
+  └── refresh-failed-at (String)           # set while refreshing fails; one duxly-errors row per episode
 ```
+
+### Expiring tokens (apps created on or after 1 Dec 2026)
+
+Shopify refuses non-expiring offline tokens for apps created on or after 1 Dec 2026. Such an app
+gets `apps/{appId}/expiring-tokens = "true"`; the callback then asks for an expiring token (1 h)
+plus a refresh token (90 days). Apps without the flag keep non-expiring tokens.
+
+`TokenRefresherFunction` is the only writer: every 15 minutes it refreshes each token that expires
+within 40 minutes, so `access-token` in SSM always has at least ~25 minutes left. **Consumers just
+read `access-token` per run, as before, and never refresh themselves.** On a 401, re-read the
+parameter; if it is unchanged, invoke the refresher with `{"appId": ..., "shop": ..., "force": true}`
+(stack output `TokenRefresherFunctionName`), then read again. A refresh token Shopify refuses means
+the merchant must open the app again; that lands in duxly-errors as app `duxly-connection`.
 
 ## AWS Region
 
@@ -272,6 +291,16 @@ aws ssm put-parameter --name "/shopify/duxly-connection/apps/{appId}/client-secr
 aws ssm put-parameter --name "/shopify/duxly-connection/apps/{appId}/name" --value "Duxly Connection {ClientName}" --type String --region eu-central-1
 aws ssm put-parameter --name "/shopify/duxly-connection/apps/{appId}/status" --value "active" --type String --region eu-central-1
 ```
+
+Apps created on or after 1 Dec 2026 also need:
+```bash
+aws ssm put-parameter --name "/shopify/duxly-connection/apps/{appId}/expiring-tokens" --value "true" --type String --region eu-central-1
+```
+
+### Step 2b: IP allowlist (Dev Dashboard, before installing on a client store)
+Since 20 Nov 2026 Shopify refuses to install a custom app on a store outside our organization
+without an enforced IP allowlist. From 1 Jan 2027 one app without one blocks installs of *all* our
+apps. Dev Dashboard → app → Settings → IP allowlist; it is not part of the TOML.
 
 ### Step 3: Create TOML file
 Create `shopify.app.{short-name}.toml` using this template:

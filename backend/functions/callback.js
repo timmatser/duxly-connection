@@ -5,7 +5,7 @@
  */
 
 const crypto = require('crypto');
-const { getAppCredentials, storeShopCredentials } = require('./credentials');
+const { getAppCredentials, storeShopCredentials, usesExpiringTokens, withShopLock } = require('./credentials');
 
 /**
  * Parse state parameter to extract app identifier
@@ -22,19 +22,17 @@ function parseState(state) {
 }
 
 /**
- * Exchange authorization code for access token
+ * Exchange authorization code for access token.
+ * expiring=true asks for an expiring offline token (1 h) plus a refresh token
+ * (90 days); Shopify requires this for apps created on or after 1 Dec 2026.
  */
-async function exchangeCodeForToken(shop, code, clientId, clientSecret) {
+async function exchangeCodeForToken(shop, code, clientId, clientSecret, expiring = false) {
+  const params = { client_id: clientId, client_secret: clientSecret, code };
+  if (expiring) params.expiring = '1';
   const response = await fetch(`https://${shop}/admin/oauth/access_token`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      client_id: clientId,
-      client_secret: clientSecret,
-      code: code,
-    }),
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+    body: new URLSearchParams(params).toString(),
   });
 
   if (!response.ok) {
@@ -122,19 +120,27 @@ exports.handler = async (event) => {
       };
     }
 
-    // Exchange code for access token
-    console.log(`Exchanging code for token: shop=${shop}, clientId=${appCredentials.clientId}`);
-    const tokenData = await exchangeCodeForToken(
-      shop,
-      code,
-      appCredentials.clientId,
-      appCredentials.clientSecret
-    );
-
-    console.log(`Token exchange response: access_token prefix=${tokenData.access_token?.substring(0, 10)}, scope=${tokenData.scope}`);
-
-    // Store credentials in Parameter Store under /shops/{appId}/{shop}/
-    await storeShopCredentials(app, shop, tokenData.access_token, tokenData.scope);
+    // Exchange code for access token and store it, under the shop's lock: the
+    // code grant retires every other refresh token, so a refresh must not run
+    // between the grant and the store. If the lock stays taken for 15 s we go on
+    // anyway (an authorisation code expires quickly) and let the refresher's own
+    // check keep the newer pair.
+    const expiring = await usesExpiringTokens(app);
+    console.log(`Exchanging code for token: shop=${shop}, clientId=${appCredentials.clientId}, expiring=${expiring}`);
+    const exchangeAndStore = async () => {
+      const tokenData = await exchangeCodeForToken(shop, code, appCredentials.clientId, appCredentials.clientSecret, expiring);
+      if (expiring && !tokenData.refresh_token) {
+        throw new Error('Asked for an expiring token but Shopify returned no refresh_token');
+      }
+      console.log(`Token exchange: scope=${tokenData.scope}, expires_in=${tokenData.expires_in ?? 'never'}`);
+      // Store credentials in Parameter Store under /shops/{appId}/{shop}/
+      await storeShopCredentials(app, shop, tokenData);
+    };
+    const { acquired } = await withShopLock(app, shop, exchangeAndStore, { waitMs: 15000 });
+    if (!acquired) {
+      console.warn(`Token lock for ${shop} (app ${app}) still held after 15 s; storing without it`);
+      await exchangeAndStore();
+    }
 
     console.log(`Successfully stored credentials for shop: ${shop}, app: ${app}`);
 
