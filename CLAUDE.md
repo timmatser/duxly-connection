@@ -252,6 +252,7 @@ Each Shopify client gets their own custom distribution app registration. All reg
 | `duxly-connection-bedshop` | Bedshop (client transfer store, Lightspeed → Shopify sync; Duxly org 129939554) | bedshop-shop-fg6pb1r9 | `shopify.app.bedshop.toml` |
 | `duxly-connection-hdw` | Handdoekwereld (Bedshop; client transfer store, Lightspeed → Shopify, stock and orders with Retail; app name "Duxly Connection HDW": names are capped at 30 characters) | handdoekwereld-epchjx5q | `shopify.app.hdw.toml` |
 | `duxly-connection-baskets` | Baskèts (read-only: one-time extract for the buying-signal prototype in `~/Dev/baskets`; sales through ShopifyQL, which needs `read_reports` and protected customer data level 2; app id 455928119297) | baskets-production | `shopify.app.baskets.toml` |
+| `duxly-connection-cadomotus` | Cádomotus (collaborator store; US distributor tags and pre-order from Exact purchase orders, work in `~/Dev/cadomotus`; app id 458521804801; expiring tokens) | cadomotus-com | `shopify.app.cadomotus.toml` |
 
 ### How It Works
 
@@ -312,6 +313,12 @@ Standard allowlist (set and enforced on every org app on 10 Dec 2026):
 
 Run "Test against recent traffic" before enforcing. Saving asks for a passkey (Tim); one
 confirmation stays valid for a few minutes.
+
+### Step 2c: App icon (always)
+Every Duxly Connection app carries the Duxly icon, so the merchant sees our logo in their admin
+and on the install screen (Tim, 10 Dec 2026; set on all 16 existing apps that day). The file is
+`assets/app-icon.jpg` (1200 × 1200). Dev Dashboard → app → Settings → App icon → Upload icon.
+It is not part of the TOML, so `shopify app deploy` does not set it.
 
 ### Step 3: Create TOML file
 Create `shopify.app.{short-name}.toml` using this template:
