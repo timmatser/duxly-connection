@@ -54,3 +54,7 @@ config.json
 
 # Shopify CLI
 .shopify/
+
+# Python bytecode
+__pycache__/
+*.pyc
