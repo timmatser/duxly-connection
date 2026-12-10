@@ -66,7 +66,8 @@ Resources:
       Handler: callback.handler
       Environment:
         Variables:
-          FRONTEND_URL: 'https://d2o2y7qfu1wk3v.cloudfront.net'
+          # Derived from the distribution in this stack, so it cannot go stale again.
+          FRONTEND_URL: !Sub 'https://${FrontendDistribution.DomainName}'
       Policies:
         - Statement:
             - Effect: Allow
