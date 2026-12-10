@@ -210,5 +210,6 @@ module.exports = {
   storeShopCredentials,
   deleteShopCredentials,
   findAppByClientId,
+  loadAllAppCredentials,
   PREFIX,
 };

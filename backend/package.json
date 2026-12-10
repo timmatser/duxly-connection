@@ -4,7 +4,7 @@
   "description": "Backend Lambda functions for Shopify app",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test test/ && python3 -m unittest discover -s test -p 'test_*.py'"
   },
   "dependencies": {
     "@aws-sdk/client-ssm": "^3.450.0",

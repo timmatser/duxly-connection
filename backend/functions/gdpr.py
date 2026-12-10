@@ -11,58 +11,84 @@ import hmac
 import hashlib
 import base64
 import os
+import re
+import time
 import boto3
-from datetime import datetime
+from datetime import datetime, timezone
 
 ssm_client = boto3.client('ssm', region_name=os.environ.get('AWS_REGION', 'eu-central-1'))
 
 
-def verify_webhook_hmac(body: str, hmac_header: str) -> bool:
-    """Verify the webhook HMAC signature from Shopify."""
-    api_secret = os.environ.get('SHOPIFY_API_SECRET', '')
+PREFIX = os.environ.get('PARAMETER_STORE_PREFIX', '/shopify/duxly-connection')
 
-    computed_hmac = base64.b64encode(
-        hmac.new(
-            api_secret.encode('utf-8'),
-            body.encode('utf-8'),
-            hashlib.sha256
-        ).digest()
-    ).decode('utf-8')
+# Shopify sends the permanent myshopify domain; anything else never reaches an SSM path.
+SHOP_DOMAIN_RE = re.compile(r'^[a-z0-9][a-z0-9-]*\.myshopify\.com$')
 
-    return hmac.compare_digest(computed_hmac, hmac_header)
+_apps_cache = {'apps': None, 'at': 0.0}
+_APPS_TTL_SECONDS = 300
 
 
-def delete_shop_data(shop: str) -> dict:
-    """Delete all stored data for a shop from Parameter Store."""
-    prefix = os.environ.get('PARAMETER_STORE_PREFIX', '/shopify/clients')
-    deleted_params = []
+def load_app_secrets() -> dict:
+    """Map appId -> client secret for every app under {PREFIX}/apps/ (cached 5 min)."""
+    now = time.time()
+    if _apps_cache['apps'] is not None and now - _apps_cache['at'] < _APPS_TTL_SECONDS:
+        return _apps_cache['apps']
 
-    try:
-        # List all parameters for this shop
-        paginator = ssm_client.get_paginator('describe_parameters')
-        for page in paginator.paginate(
-            ParameterFilters=[
-                {
-                    'Key': 'Name',
-                    'Option': 'BeginsWith',
-                    'Values': [f'{prefix}/{shop}/']
-                }
-            ]
-        ):
-            for param in page.get('Parameters', []):
-                param_name = param['Name']
-                ssm_client.delete_parameter(Name=param_name)
-                deleted_params.append(param_name)
-                print(f"Deleted parameter: {param_name}")
+    apps = {}
+    paginator = ssm_client.get_paginator('get_parameters_by_path')
+    for page in paginator.paginate(Path=f'{PREFIX}/apps/', Recursive=True, WithDecryption=True):
+        for param in page.get('Parameters', []):
+            parts = param['Name'][len(f'{PREFIX}/apps/'):].split('/')
+            if len(parts) >= 2 and parts[1] == 'client-secret':
+                apps[parts[0]] = param['Value']
 
-    except Exception as e:
-        print(f"Error deleting shop data: {e}")
-        raise
+    _apps_cache['apps'] = apps
+    _apps_cache['at'] = now
+    return apps
+
+
+def verify_webhook_hmac(body: bytes, hmac_header: str, secret: str) -> bool:
+    """True when hmac_header is the base64 HMAC-SHA256 of the raw body under secret."""
+    if not secret or not hmac_header:
+        return False
+    computed = base64.b64encode(hmac.new(secret.encode('utf-8'), body, hashlib.sha256).digest()).decode('ascii')
+    return hmac.compare_digest(computed, hmac_header)
+
+
+def find_signing_app(body: bytes, hmac_header: str, apps: dict):
+    """The appId whose client secret signed this body, or None."""
+    for app_id, secret in apps.items():
+        if verify_webhook_hmac(body, hmac_header, secret):
+            return app_id
+    return None
+
+
+def raw_body(event) -> bytes:
+    body = event.get('body') or ''
+    if event.get('isBase64Encoded'):
+        return base64.b64decode(body)
+    return body.encode('utf-8')
+
+
+def delete_shop_data(app_id: str, shop: str) -> dict:
+    """Delete every parameter under {PREFIX}/shops/{app_id}/{shop}/ (exact path, one app)."""
+    names = []
+    paginator = ssm_client.get_paginator('get_parameters_by_path')
+    for page in paginator.paginate(Path=f'{PREFIX}/shops/{app_id}/{shop}', Recursive=True):
+        names.extend(p['Name'] for p in page.get('Parameters', []))
+
+    for name in names:
+        try:
+            ssm_client.delete_parameter(Name=name)
+        except ssm_client.exceptions.ParameterNotFound:
+            pass
+        print(f"Deleted parameter: {name}")
 
     return {
         'shop': shop,
-        'deleted_parameters': deleted_params,
-        'deleted_at': datetime.utcnow().isoformat()
+        'app': app_id,
+        'deleted_parameters': names,
+        'deleted_at': datetime.now(timezone.utc).isoformat()
     }
 
 
@@ -81,10 +107,11 @@ def handler(event, context):
         hmac_header = headers_lower.get('x-shopify-hmac-sha256', '')
         shop_domain = headers_lower.get('x-shopify-shop-domain', '')
 
-        body = event.get('body', '')
+        body = raw_body(event)
 
-        # Verify HMAC signature
-        if not verify_webhook_hmac(body, hmac_header):
+        # Verify the signature against every app's secret; the match tells us the app.
+        app_id = find_signing_app(body, hmac_header, load_app_secrets())
+        if not app_id:
             print(f"Invalid HMAC signature for webhook from {shop_domain}")
             return {
                 'statusCode': 401,
@@ -94,8 +121,8 @@ def handler(event, context):
         # Parse the webhook payload
         payload = json.loads(body) if body else {}
 
-        print(f"Received GDPR webhook: {webhook_topic} from {shop_domain}")
-        print(f"Payload: {json.dumps(payload)}")
+        # No payload logging: customers/* payloads carry customer personal data.
+        print(f"Received GDPR webhook: {webhook_topic} from {shop_domain} (app {app_id})")
 
         # Route to appropriate handler
         if webhook_topic == 'customers/data_request':
@@ -103,7 +130,7 @@ def handler(event, context):
         elif webhook_topic == 'customers/redact':
             return handle_customer_redact(payload, shop_domain)
         elif webhook_topic == 'shop/redact':
-            return handle_shop_redact(payload, shop_domain)
+            return handle_shop_redact(app_id, shop_domain)
         else:
             print(f"Unknown webhook topic: {webhook_topic}")
             return {
@@ -183,33 +210,34 @@ def handle_customer_redact(payload: dict, shop_domain: str) -> dict:
     }
 
 
-def handle_shop_redact(payload: dict, shop_domain: str) -> dict:
+def handle_shop_redact(app_id: str, shop_domain: str) -> dict:
     """
     Handle shop/redact webhook.
-    Called 48 hours after a shop uninstalls the app.
-    Must delete all shop data.
+    Sent 48 hours after a shop uninstalls the app: delete everything this app
+    stored for this shop. Shop comes from the signed header, app from the secret
+    that verified it.
     """
-    shop_id = payload.get('shop_id')
-    shop_domain_from_payload = payload.get('shop_domain')
+    print(f"Shop redact request - Shop: {shop_domain}, App: {app_id}")
 
-    print(f"Shop redact request - Shop: {shop_domain_from_payload}, ID: {shop_id}")
-
-    try:
-        # Delete all stored data for this shop
-        deletion_result = delete_shop_data(shop_domain_from_payload)
-
-        response_data = {
-            'shop_id': shop_id,
-            'shop_domain': shop_domain_from_payload,
-            'action_taken': 'data_deleted',
-            'details': deletion_result,
-            'message': 'All shop data has been deleted from our systems.'
-        }
-
+    if not SHOP_DOMAIN_RE.match(shop_domain or ''):
+        print(f"Signed shop/redact with unexpected shop domain, nothing deleted: {shop_domain}")
         return {
             'statusCode': 200,
             'headers': {'Content-Type': 'application/json'},
-            'body': json.dumps(response_data)
+            'body': json.dumps({'action_taken': 'none', 'shop_domain': shop_domain})
+        }
+
+    try:
+        deletion_result = delete_shop_data(app_id, shop_domain)
+        return {
+            'statusCode': 200,
+            'headers': {'Content-Type': 'application/json'},
+            'body': json.dumps({
+                'shop_domain': shop_domain,
+                'action_taken': 'data_deleted',
+                'deleted': len(deletion_result['deleted_parameters']),
+                'message': 'All shop data has been deleted from our systems.'
+            })
         }
 
     except Exception as e:
@@ -217,8 +245,5 @@ def handle_shop_redact(payload: dict, shop_domain: str) -> dict:
         return {
             'statusCode': 500,
             'headers': {'Content-Type': 'application/json'},
-            'body': json.dumps({
-                'error': 'Failed to delete shop data',
-                'message': str(e)
-            })
+            'body': json.dumps({'error': 'Failed to delete shop data'})
         }

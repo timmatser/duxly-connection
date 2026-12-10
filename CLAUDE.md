@@ -163,7 +163,19 @@ Default: `eu-central-1`
 
 ## Deployed Resources
 
-Current deployment (managed by CDK stack `duxly-connection`, last redeployed 2026-03-20):
+Current deployment: CloudFormation stack `duxly-connection`, deployed with **SAM from `template.yaml`**
+(not the CDK code in `infrastructure/`, which is stale and no longer matches the live stack):
+
+```bash
+sam deploy --template-file template.yaml --stack-name duxly-connection --resolve-s3 \
+  --capabilities CAPABILITY_IAM --region eu-central-1 --no-execute-changeset   # review, then execute
+```
+
+Tests: `cd backend && npm test` (node:test for the JS handlers, unittest for `gdpr.py`).
+
+Webhooks (`/webhooks`, `/webhooks/gdpr/*`) are shared by every client app. They find the app by
+trying each app's client secret against `X-Shopify-Hmac-Sha256` over the raw body; nothing in SSM
+is touched before one verifies, and deletes go by exact path `/shops/{appId}/{shop}/`.
 
 | Resource | Value |
 |----------|-------|
