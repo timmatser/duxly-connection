@@ -302,6 +302,17 @@ Since 20 Nov 2026 Shopify refuses to install a custom app on a store outside our
 without an enforced IP allowlist. From 1 Jan 2027 one app without one blocks installs of *all* our
 apps. Dev Dashboard → app → Settings → IP allowlist; it is not part of the TOML.
 
+Standard allowlist (set and enforced on every org app on 10 Dec 2026):
+- IPs: `62.108.26.182` (office, Vodafone), `87.212.178.175`, `5.132.96.158`, `5.132.110.122`
+  (Odido lines that local scripts run from; not known to be static: if one changes, those scripts get 403)
+- ASN `16509` (AWS: Lambda and Lightsail), limited to country **Germany** (eu-central-1)
+- Exceptions: Liefs Lies also allows United Kingdom (its sync runs in AWS eu-west-2), Style Loopapp
+  also allows United States (AWS us-west-2). HDW is not set yet (in-org store; a mobile Odido IP
+  would be blocked). Baskèts and Duxly Translate had their own allowlists already.
+
+Run "Test against recent traffic" before enforcing. Saving asks for a passkey (Tim); one
+confirmation stays valid for a few minutes.
+
 ### Step 3: Create TOML file
 Create `shopify.app.{short-name}.toml` using this template:
 ```toml
